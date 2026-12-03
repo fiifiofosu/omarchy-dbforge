@@ -31,6 +31,11 @@ Panel {
   // the dropdowns because the version list depends on the engine, and the
   // dropdowns' own `value` stops following a binding once a user picks.
   property bool createOpen: false
+  property bool projectsOpen: false
+  property string idleInstanceId: ""
+  readonly property var idleInstance: db.instances.find(function(item) { return item.id === idleInstanceId })
+  readonly property bool canChangeInstances: db.ready && !db.offline && !db.busy && !db.creating
+  readonly property bool hasPresetPath: projectPath.text.trim().startsWith("/")
   property SafeTextField pasteTarget: null
   property string createEngine: ""
   property string createVersion: ""
@@ -137,6 +142,8 @@ Panel {
   function openCreate() {
     if (createOpen) { nameField.forceActiveFocus(); return }
     if (!canCreate) return
+    projectsOpen = false
+    idleInstanceId = ""
     if (db.engines.length === 0) db.loadEngines()
     pickDefaultEngine()
     nameField.text = ""
@@ -155,6 +162,53 @@ Panel {
     if (!canCreate || createEngine === "" || version === "") return
     db.create(createEngine + ":" + version, nameField.text.trim())
     closeCreate()
+  }
+
+  function openProjects() {
+    if (!db.ready || db.offline) return
+    createOpen = false
+    idleInstanceId = ""
+    if (projectPath.text === "") projectPath.text = String(db.setting("projectPresetPath", ""))
+    projectsOpen = true
+    Qt.callLater(function() { if (root.projectsOpen) projectPath.forceActiveFocus() })
+  }
+
+  function closeProjects() {
+    projectsOpen = false
+    keyCatcher.forceActiveFocus()
+  }
+
+  function runProject(verb) {
+    if (!canChangeInstances || !hasPresetPath) return
+    db.runProject(verb, projectPath.text.trim())
+  }
+
+  function openIdleSleep(instance) {
+    if (!Model.isActionable(instance) || !canChangeInstances) return
+    createOpen = false
+    projectsOpen = false
+    idleInstanceId = instance.id
+    Qt.callLater(function() {
+      var choice = idleOptions.itemAt(2)
+      if (root.idleInstanceId !== "" && choice) choice.forceActiveFocus()
+    })
+  }
+
+  function closeIdleSleep() {
+    idleInstanceId = ""
+    keyCatcher.forceActiveFocus()
+  }
+
+  function setIdleSleep(value) {
+    if (!idleInstance || !canChangeInstances) return
+    db.setIdleSleep(idleInstance.id, value)
+  }
+
+  function closeActiveForm() {
+    if (createOpen) closeCreate()
+    else if (projectsOpen) closeProjects()
+    else if (idleInstanceId !== "") closeIdleSleep()
+    else close()
   }
 
   function scrollItemIntoView(item) {
@@ -190,6 +244,8 @@ Panel {
     cursorActive = false
     cursor = 0
     createOpen = false
+    projectsOpen = false
+    idleInstanceId = ""
     if (panelFlick) panelFlick.contentY = 0
     db.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -204,11 +260,15 @@ Panel {
     target: db
     // The list is rebuilt on every poll, so a cursor parked on the last row
     // would point past the end as soon as an instance is destroyed elsewhere.
-    function onInstancesChanged() { root.clampCursor() }
+    function onInstancesChanged() {
+      root.clampCursor()
+      if (root.idleInstanceId !== "" && !Model.isActionable(root.idleInstance))
+        root.closeIdleSleep()
+    }
     // The engine list can arrive after the form has opened.
     function onEnginesChanged() { root.pickDefaultEngine() }
     function onClipboardRead(text) {
-      if (root.pasteTarget && root.createOpen) root.pasteTarget.insertPasted(text)
+      if (root.pasteTarget && (root.createOpen || root.projectsOpen)) root.pasteTarget.insertPasted(text)
       root.pasteTarget = null
     }
   }
@@ -267,13 +327,14 @@ Panel {
       // While the form's fields or dropdowns own the keyboard, j/k/n/Esc
       // belong to them and not to the panel cursor.
       blocked: nameField.activeFocus || versionField.activeFocus
+        || root.projectsOpen || root.idleInstanceId !== ""
         || engineDropdown.popupOpen || versionDropdown.popupOpen
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
         root.moveCursor(dx, dy)
       }
       onActivateRequested: if (root.cursorActive) root.activateCursor()
-      onCloseRequested: root.createOpen ? root.closeCreate() : root.close()
+      onCloseRequested: root.closeActiveForm()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         var key = String(t || "").toLowerCase()
@@ -281,6 +342,8 @@ Panel {
         else if (key === "c") root.copySelected()
         else if (key === "t") db.openTui()
         else if (key === "n") root.openCreate()
+        else if (key === "p") root.projectsOpen ? root.closeProjects() : root.openProjects()
+        else if (key === "i") root.openIdleSleep(root.selectedInstance())
       }
 
       // Everything above the instance list stays put; only the list scrolls.
@@ -316,6 +379,15 @@ Panel {
           trailingControl: Component {
             Row {
               spacing: Style.space(4)
+
+              Button {
+                text: "Projects"
+                bordered: root.projectsOpen
+                foreground: hero.foreground
+                fontFamily: hero.fontFamily
+                enabled: (db.ready && !db.offline) || root.projectsOpen
+                onClicked: root.projectsOpen ? root.closeProjects() : root.openProjects()
+              }
 
               PanelActionButton {
                 iconText: root.createOpen ? "󰅖" : "󰐕"
@@ -473,6 +545,140 @@ Panel {
               foreground: root.foreground
               fontFamily: root.fontFamily
               onClicked: root.submitCreate()
+            }
+          }
+        }
+
+        Column {
+          visible: root.projectsOpen
+          width: parent.width
+          spacing: Style.space(8)
+          Keys.onEscapePressed: root.closeProjects()
+
+          PanelSectionHeader {
+            text: "PROJECT PRESET"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+          }
+
+          SafeTextField {
+            id: projectPath
+            width: parent.width
+            maximumLength: 4096
+            enabled: !db.busy && !db.creating
+            allowed: /[^\u0000-\u001F\u007F]/
+            placeholderText: "/path/to/dbforge.toml"
+            onAccepted: root.runProject("project-status")
+            onTextChanged: db.projectResult = ""
+            Keys.onEscapePressed: root.closeProjects()
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Button {
+              text: "Start"
+              focusable: true
+              bordered: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: root.canChangeInstances && root.hasPresetPath
+              onClicked: root.runProject("up")
+            }
+
+            Button {
+              text: "Stop"
+              focusable: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: root.canChangeInstances && root.hasPresetPath
+              onClicked: root.runProject("down")
+            }
+
+            Button {
+              text: "Status"
+              focusable: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: root.canChangeInstances && root.hasPresetPath
+              onClicked: root.runProject("project-status")
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Button {
+              text: "Done"
+              focusable: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.closeProjects()
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: text !== ""
+            width: parent.width
+            text: db.projectResult
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+          }
+        }
+
+        Column {
+          visible: root.idleInstanceId !== "" && !!root.idleInstance
+          width: parent.width
+          spacing: Style.space(8)
+          Keys.onEscapePressed: root.closeIdleSleep()
+
+          PanelSectionHeader {
+            text: "IDLE SLEEP"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            text: root.idleInstance
+              ? root.idleInstance.id + "  ·  " + Model.idleDetail(root.idleInstance, Date.now()) : ""
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Repeater {
+              id: idleOptions
+              model: [{ label: "Off", value: "off" }, { label: "15m", value: "15m" },
+                      { label: "30m", value: "30m" }, { label: "1h", value: "1h" }]
+              Button {
+                required property var modelData
+                text: modelData.label
+                focusable: true
+                selected: Model.idlePolicy(root.idleInstance) === modelData.label
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: root.canChangeInstances
+                onClicked: root.setIdleSleep(modelData.value)
+              }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Button {
+              text: "Done"
+              focusable: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.closeIdleSleep()
             }
           }
         }
@@ -816,6 +1022,17 @@ Panel {
         tooltipText: "Copy connection string"
         Layout.alignment: Qt.AlignVCenter
         onClicked: db.copyConnString(instanceRow.instance)
+      }
+
+      PanelActionButton {
+        iconText: "󰔟"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        tooltipText: "Idle sleep"
+        Layout.alignment: Qt.AlignVCenter
+        visible: Model.isActionable(instanceRow.instance)
+        enabled: root.canChangeInstances
+        onClicked: root.openIdleSleep(instanceRow.instance)
       }
 
       // A missing container has drifted out from under the daemon, so there is

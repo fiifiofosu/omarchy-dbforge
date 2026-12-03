@@ -26,6 +26,10 @@ Usage:
   dbctl create <engine:version> [--name ID] [--port N] [--no-start]
                                 [--restart no|on-failure|always]
   dbctl list [--json]
+  dbctl up [--file PATH]
+  dbctl down [--file PATH]
+  dbctl project-status [--file PATH]
+  dbctl idle-sleep <id> [duration|off]
   dbctl start <id>
   dbctl stop <id>
   dbctl restart <id>
@@ -67,6 +71,10 @@ func Run(ctx context.Context, args []string) int {
 		err = cmdCreate(ctx, c, rest)
 	case "list", "ls":
 		err = cmdList(ctx, c, rest)
+	case "up", "down", "project-status":
+		err = cmdProject(ctx, c, cmd, rest)
+	case "idle-sleep":
+		err = cmdIdleSleep(ctx, c, rest)
 	case "start":
 		err = cmdSimple(ctx, rest, "start", "started", c.Start)
 	case "stop":
@@ -230,6 +238,8 @@ func statusLabel(i model.Instance) string {
 		return "missing(!)"
 	case i.Status != model.StatusRunning && i.LastExitCode != 0:
 		return fmt.Sprintf("exited(%d)", i.LastExitCode)
+	case i.Status == model.StatusStopped && i.IdleSleeping:
+		return "sleeping"
 	default:
 		return string(i.Status)
 	}

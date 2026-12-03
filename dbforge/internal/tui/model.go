@@ -581,6 +581,8 @@ func statusLabel(i model.Instance) string {
 		return "missing(!)"
 	case i.Status != model.StatusRunning && i.LastExitCode != 0:
 		return fmt.Sprintf("exited(%d)", i.LastExitCode)
+	case i.Status == model.StatusStopped && i.IdleSleeping:
+		return "sleeping"
 	default:
 		return string(i.Status)
 	}

@@ -21,7 +21,7 @@ const Model = {}
 new Function("exports", source + "\n" + [
   "parseList", "summarize", "summaryText", "barLabel",
   "statusWord", "severity", "rowMeta", "isRunning", "isActionable", "elide",
-  "parseEngines", "defaultInstanceId"
+  "parseEngines", "defaultInstanceId", "idleDetail", "idlePolicy", "projectStatusText"
 ].map(n => `exports.${n} = ${n}`).join("\n"))(Model)
 
 let failures = 0
@@ -77,6 +77,20 @@ eq(Model.statusWord({ status: "stopped", last_exit_code: 137 }), "exited 137",
    "an unclean exit says so")
 eq(Model.statusWord({ status: "stopped", last_exit_code: 0, suspended: true }), "suspended",
    "suspended is distinct from stopped")
+const sleeping = Model.parseList('[{"id":"app-db","status":"stopped","idle_sleeping":true}]').instances[0]
+eq(Model.statusWord(sleeping), "sleeping", "idle sleep is visible on stopped instances")
+eq(Model.isActionable(sleeping), true, "sleeping instances can be started")
+const idle = Model.parseList(JSON.stringify([{
+  id: "app-db", status: "running", idle_after_ns: 1800000000000,
+  idle_deadline: "2026-01-01T12:04:00Z"
+}])).instances[0]
+eq(Model.idleDetail(idle, Date.parse("2026-01-01T12:01:30Z")), "30m · eligible in 3m",
+   "the idle control shows the current policy and approximate deadline")
+eq(Model.idlePolicy(sleeping), "Off", "older daemons have no idle policy")
+eq(Model.projectStatusText("INSTANCE   PORT\napp-db     15432"),
+   "INSTANCE   PORT\napp-db     15432", "project status preserves table column spacing")
+eq(Model.projectStatusText("1\n2\n3\n4\n5\n6\n7"), "1\n2\n3\n4\n5\n…",
+   "large project status output fits in a bounded panel")
 eq(Model.statusWord({ status: "missing" }), "missing", "missing is named")
 
 // A missing container has drifted out from under the daemon. Offering a switch

@@ -11,9 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"time"
-
 	"sync"
+	"time"
 
 	"github.com/fiifiofosu/dbforge/internal/model"
 	"github.com/fiifiofosu/dbforge/internal/runtime"
@@ -68,6 +67,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /version", s.handleVersion)
 	mux.HandleFunc("GET /instances", s.handleList)
 	mux.HandleFunc("POST /instances", s.handleCreate)
+	mux.HandleFunc("POST /project-instances", s.handleCreate)
+	mux.HandleFunc("PUT /project-instances/{id}", s.handleProjectState)
+	mux.HandleFunc("PUT /instances/{id}/idle-sleep", s.handleIdleSleep)
 	mux.HandleFunc("POST /instances/{id}/start", s.handleStart)
 	mux.HandleFunc("POST /instances/{id}/stop", s.handleStop)
 	mux.HandleFunc("POST /instances/{id}/restart", s.handleRestart)
@@ -123,6 +125,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var opt CreateOptions
 	if err := json.NewDecoder(r.Body).Decode(&opt); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	if r.URL.Path == "/project-instances" && opt.Project == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "project name required"})
 		return
 	}
 	if r.URL.Query().Get("stream") == "true" {
@@ -271,6 +277,34 @@ func (s *Server) handleRestartPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"restart": body.Policy})
+}
+
+func (s *Server) handleProjectState(w http.ResponseWriter, r *http.Request) {
+	var action ProjectAction
+	if err := json.NewDecoder(r.Body).Decode(&action); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	if err := s.mgr.SetProjectState(r.Context(), r.PathValue("id"), action); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleIdleSleep(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		After *time.Duration `json:"after_ns"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.After == nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "idle sleep timeout required"})
+		return
+	}
+	if err := s.mgr.SetIdleAfter(r.Context(), r.PathValue("id"), *body.After); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {

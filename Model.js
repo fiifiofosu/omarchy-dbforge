@@ -27,6 +27,7 @@ function statusWord(instance) {
   }
   if (instance.status === "running") return "running"
   if (instance.suspended === true) return "suspended"
+  if (instance.idle_sleeping === true) return "sleeping"
   return "stopped"
 }
 
@@ -59,6 +60,10 @@ function parseList(raw) {
       restart: String(it.restart || ""),
       desired: String(it.desired || ""),
       suspended: it.suspended === true,
+      idle_sleeping: it.idle_sleeping === true,
+      idle_after_ns: typeof it.idle_after_ns === "number" && isFinite(it.idle_after_ns)
+        ? Math.max(0, it.idle_after_ns) : 0,
+      idle_deadline: typeof it.idle_deadline === "string" ? it.idle_deadline.substring(0, 40) : "",
       last_exit_code: Number(it.last_exit_code || 0)
     })
   }
@@ -162,4 +167,34 @@ function elide(text, limit) {
   var value = String(text || "").replace(/\s+/g, " ").trim()
   var cap = limit || 140
   return value.length > cap ? value.substring(0, cap - 1) + "…" : value
+}
+
+// The project command prints a table. Keep the panel bounded even when a
+// preset declares many databases or an older CLI returns unexpected output.
+function projectStatusText(raw) {
+  var lines = String(raw || "").substring(0, 4096).trim().split(/\r?\n/)
+  var visible = lines.slice(0, 5).map(function(line) {
+    var clean = line.replace(/[\u0000-\u001F\u007F]/g, " ")
+    return clean.length > 86 ? clean.substring(0, 85) + "…" : clean
+  })
+  if (lines.length > 5) visible.push("…")
+  return visible.join("\n")
+}
+
+function idlePolicy(instance) {
+  var seconds = Math.floor((instance ? instance.idle_after_ns || 0 : 0) / 1000000000)
+  if (seconds <= 0) return "Off"
+  if (seconds % 3600 === 0) return (seconds / 3600) + "h"
+  if (seconds % 60 === 0) return (seconds / 60) + "m"
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s"
+  return "Custom"
+}
+
+function idleDetail(instance, now) {
+  var policy = idlePolicy(instance)
+  if (policy === "Off" || !instance || instance.status !== "running") return policy
+  var deadline = Date.parse(instance.idle_deadline)
+  if (!isFinite(deadline)) return policy
+  var minutes = Math.ceil((deadline - now) / 60000)
+  return minutes > 0 ? policy + " · eligible in " + minutes + "m" : policy + " · eligible now"
 }

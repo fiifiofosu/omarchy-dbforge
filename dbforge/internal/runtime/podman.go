@@ -27,7 +27,10 @@ import (
 )
 
 // Podman drives a rootless Podman via its REST socket.
-type Podman struct{ conn context.Context }
+type Podman struct {
+	conn   context.Context
+	socket string
+}
 
 // DefaultSocket returns the rootless Podman socket path for this user,
 // honouring the conventional XDG_RUNTIME_DIR location.
@@ -57,7 +60,7 @@ func NewPodman(ctx context.Context, socket string) (*Podman, error) {
 		return nil, fmt.Errorf("connecting to podman at %s: %w\n"+
 			"hint: enable the rootless socket with `systemctl --user enable --now podman.socket`", socket, err)
 	}
-	return &Podman{conn: conn}, nil
+	return &Podman{conn: conn, socket: socket}, nil
 }
 
 func (p *Podman) Ping(context.Context) error {
@@ -353,7 +356,6 @@ func strPtr(s string) *string { return &s }
 
 // RemovePath deletes a host path from inside the rootless user namespace.
 //
-// This is the one place DBForge shells out rather than using the bindings.
 // `podman unshare` re-executes a command inside the same UID mapping the
 // containers use, which is the only way to unlink files a container created
 // as a non-root user: on the host those are owned by a subuid (uid 999 in the

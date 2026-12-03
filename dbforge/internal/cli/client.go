@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/fiifiofosu/dbforge/internal/daemon"
 	"github.com/fiifiofosu/dbforge/internal/model"
@@ -122,7 +123,11 @@ func (c *Client) Create(ctx context.Context, opt daemon.CreateOptions) (model.In
 // The response is 200 as soon as the work starts, so failures arrive in the
 // stream rather than the status line -- see the server side for why.
 func (c *Client) CreateStream(ctx context.Context, opt daemon.CreateOptions, onProgress func(runtime.PullEvent)) (model.Instance, error) {
-	resp, err := c.do(ctx, http.MethodPost, "/instances?stream=true", opt)
+	path := "/instances?stream=true"
+	if opt.Project != "" {
+		path = "/project-instances?stream=true"
+	}
+	resp, err := c.do(ctx, http.MethodPost, path, opt)
 	if err != nil {
 		return model.Instance{}, err
 	}
@@ -287,4 +292,21 @@ func (c *Client) Credentials(ctx context.Context, id string) (conn, password str
 	}
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	return out.ConnString, out.Password, err
+}
+
+func (c *Client) SetProjectState(ctx context.Context, id string, action daemon.ProjectAction) error {
+	resp, err := c.do(ctx, http.MethodPut, "/project-instances/"+url.PathEscape(id), action)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func (c *Client) SetIdleAfter(ctx context.Context, id string, after time.Duration) error {
+	resp, err := c.do(ctx, http.MethodPut, "/instances/"+url.PathEscape(id)+"/idle-sleep",
+		map[string]time.Duration{"after_ns": after})
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
 }

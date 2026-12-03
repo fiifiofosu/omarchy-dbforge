@@ -24,6 +24,8 @@ Postgres 15 alongside a Redis 7 is three commands and no conflicts.
 - [Upgrading and uninstalling](#upgrading-and-uninstalling)
 - [Quick start](#quick-start)
 - [Commands](#commands)
+- [Project presets](#project-presets)
+- [Idle sleep](#idle-sleep)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
 - [Where things live](#where-things-live)
@@ -268,6 +270,10 @@ psql "$(dbctl conn app-db)"
 ```
 dbctl create <engine:version> [--name ID] [--port N] [--no-start]
 dbctl list [--json]
+dbctl up [--file PATH]
+dbctl down [--file PATH]
+dbctl project-status [--file PATH]
+dbctl idle-sleep <id> [duration|off]
 dbctl start <id>
 dbctl stop <id>
 dbctl rm <id> [--wipe-data] [--force] [--yes]
@@ -391,6 +397,69 @@ It changes nothing, so it is safe to run on a machine where nothing works —
 which is the only machine you will ever run it on.
 
 ---
+
+## Project presets
+
+Commit a `dbforge.toml` at the root of a project with the engines and versions
+it needs. The project name forms part of the instance IDs, so pick a name
+distinct from your other local projects.
+
+```toml
+project = "myapp"
+
+[databases.db]
+engine = "postgres:16"
+idle_sleep = "30m"
+
+[databases.cache]
+engine = "redis:7"
+```
+
+From the directory containing the file:
+
+```sh
+dbctl up
+dbctl project-status
+dbctl conn myapp-db
+dbctl down
+```
+
+All three project commands accept `--file PATH`. `up` creates missing
+instances with allocated ports and local credentials, then reuses their
+containers and data on later runs. `down` stops the instances declared in the
+file and leaves their data in place. If you remove an entry from the file,
+you can still stop its old instance with `dbctl stop <id>`.
+
+If an existing instance belongs to another project, or its engine or version
+differs from the preset, `up` reports the conflict before making changes.
+Changing a version in the file does not migrate any data. If an image pull or
+start fails partway through `up`, instances already created are kept, and you
+can rerun `up` after fixing the problem.
+
+## Idle sleep
+
+Idle sleep is off by default. To enable it for an existing instance, inspect
+its policy, or turn it off:
+
+```sh
+dbctl idle-sleep myapp-db 30m
+dbctl idle-sleep myapp-db
+dbctl idle-sleep myapp-db off
+```
+
+The minimum timeout is one minute. DBForge checks for open TCP connections
+and recent TCP traffic inside the container on each supervision pass (every
+30 seconds by default). Open connection pools keep the database awake, and
+an unavailable activity sample resets the timer. An eligible stop may happen
+after the displayed time, when the next check runs. Work done only through
+a Unix socket inside the container is outside this signal. Leave idle sleep
+off if you rely on that access or run background jobs inside your database.
+
+A sleeping database keeps its data and assigned port. It stays stopped
+through daemon restarts and can be woken with `dbctl start <id>` or
+`dbctl up`. A new client connection does not wake it automatically. If a
+preset specifies `idle_sleep`, `up` applies that value, including `"off"`.
+Omit the field to preserve each developer's local policy.
 
 ## The status bar widget
 

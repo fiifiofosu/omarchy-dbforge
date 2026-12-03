@@ -88,8 +88,8 @@ type Instance struct {
 	Restart RestartPolicy `json:"restart" toml:"restart"`
 
 	// Desired is what the user last asked for. Unlike Status it *is*
-	// authoritative when persisted: only an explicit start or stop changes it,
-	// so a container that died on its own does not look like a deliberate stop.
+	// authoritative when persisted: an explicit stop or opted-in idle sleep
+	// changes it so a container that died on its own can still be restored.
 	Desired DesiredState `json:"desired" toml:"desired"`
 
 	// StartedAt is when the container last started. Derived, not persisted as
@@ -112,6 +112,11 @@ type Instance struct {
 	// asked for DBForge to go away. An explicit start or stop clears it.
 	Suspended bool `json:"suspended,omitempty" toml:"suspended,omitempty"`
 
+	Project      string        `json:"project,omitempty" toml:"project,omitempty"`
+	IdleAfter    time.Duration `json:"idle_after_ns,omitempty" toml:"idle_after_ns,omitempty"`
+	IdleSleeping bool          `json:"idle_sleeping,omitempty" toml:"idle_sleeping,omitempty"`
+	IdleDeadline *time.Time    `json:"idle_deadline,omitempty" toml:"-"`
+
 	// Scope isolates one DBForge installation from another on the same host.
 	// Containers are found by label, so without this a second daemon -- a test
 	// run, or a throwaway config -- would adopt the containers belonging to
@@ -127,7 +132,7 @@ func (i Instance) ContainerName() string { return "dbforge-" + i.ID }
 // entire state from Podman alone -- Podman is ground truth, the TOML file is
 // only an index (spec 6).
 func (i Instance) Labels() map[string]string {
-	return map[string]string{
+	labels := map[string]string{
 		"io.dbforge.managed":  "true",
 		"io.dbforge.id":       i.ID,
 		"io.dbforge.engine":   i.Engine,
@@ -138,6 +143,10 @@ func (i Instance) Labels() map[string]string {
 		"io.dbforge.desired":  string(i.Desired),
 		"io.dbforge.scope":    i.Scope,
 	}
+	if i.Project != "" {
+		labels["io.dbforge.project"] = i.Project
+	}
+	return labels
 }
 
 // ShouldAutoStart reports whether the daemon should bring this instance back

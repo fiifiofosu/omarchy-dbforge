@@ -64,7 +64,9 @@ type Manager struct {
 	cfg    Config
 	log    *slog.Logger
 	notify *notify.Notifier
-	clock  func() time.Time
+	// Serialize store reads and writes, including the order of saved snapshots.
+	persistMu sync.Mutex
+	clock     func() time.Time
 
 	// mu guards the instances map itself, and gen.
 	mu        sync.Mutex
@@ -87,6 +89,7 @@ type Manager struct {
 	// locks serialises mutations per instance id, so two dbctl calls racing
 	// on the same instance queue rather than interleave (spec 7, phase 2).
 	locks map[string]*sync.Mutex
+	idle  map[string]idleObservation
 }
 
 // NewManager builds a Manager. Call Reconcile before serving.
@@ -105,6 +108,7 @@ func NewManager(rt runtime.Runtime, st *store.Store, cfg Config) *Manager {
 		clock:     time.Now,
 		instances: map[string]*model.Instance{},
 		locks:     map[string]*sync.Mutex{},
+		idle:      map[string]idleObservation{},
 	}
 }
 
@@ -165,7 +169,10 @@ func (m *Manager) Reconcile(ctx context.Context) (ReconcileReport, error) {
 	startGen := m.gen
 	m.mu.Unlock()
 
+	m.persistMu.Lock()
 	persisted, err := m.st.Load()
+	migrated := m.st.LoadedVersion() < store.SchemaVersion
+	m.persistMu.Unlock()
 	if err != nil {
 		return rep, fmt.Errorf("loading config: %w", err)
 	}
@@ -191,6 +198,7 @@ func (m *Manager) Reconcile(ctx context.Context) (ReconcileReport, error) {
 		c, found := byName[inst.ContainerName()]
 		switch {
 		case found:
+			inst.Project = c.Labels["io.dbforge.project"]
 			inst.ContainerID = c.ID
 			inst.Status = statusFrom(c)
 			inst.StartedAt = c.StartedAt
@@ -263,8 +271,6 @@ func (m *Manager) Reconcile(ctx context.Context) (ReconcileReport, error) {
 	// drifted, or a config that happens to reconcile cleanly stays on the old
 	// schema indefinitely -- and the next release's migration would then be
 	// starting from a version it no longer expects.
-	migrated := m.st.LoadedVersion() < store.SchemaVersion
-
 	if drifted || migrated {
 		// Reconciliation changed our view, so the index is stale. Force the
 		// write: we have just read the world, and our view is authoritative.
@@ -330,10 +336,13 @@ func instanceFromLabels(c runtime.Container) (model.Instance, error) {
 		Restart:     model.RestartPolicy(c.Labels["io.dbforge.restart"]),
 		Desired:     model.DesiredState(c.Labels["io.dbforge.desired"]),
 		Scope:       c.Labels[ScopeLabel],
+		Project:     c.Labels["io.dbforge.project"],
 	}), nil
 }
 
 func (m *Manager) save(force bool) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.Lock()
 	out := make([]model.Instance, 0, len(m.instances))
 	for _, i := range m.instances {
@@ -376,7 +385,12 @@ func (m *Manager) List(ctx context.Context) ([]model.Instance, error) {
 	defer m.mu.Unlock()
 	out := make([]model.Instance, 0, len(m.instances))
 	for _, i := range m.instances {
-		out = append(out, *i)
+		inst := *i
+		if sample, ok := m.idle[i.ID]; ok && sample.matches(inst) {
+			deadline := sample.since.Add(inst.IdleAfter)
+			inst.IdleDeadline = &deadline
+		}
+		out = append(out, inst)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out, nil
@@ -414,7 +428,9 @@ type CreateOptions struct {
 	NanoCPUs         int64
 	Start            bool
 	// Restart is the policy for automatic restarts. Empty means the default.
-	Restart model.RestartPolicy
+	Restart   model.RestartPolicy
+	Project   string
+	IdleAfter time.Duration
 
 	// OnProgress, when set, is called as the image is pulled. It is not part
 	// of the wire format -- the server sets it to a function that streams
@@ -433,6 +449,14 @@ func (m *Manager) Create(ctx context.Context, opt CreateOptions) (model.Instance
 		opt.ID = fmt.Sprintf("%s%s", eng.Name, version)
 	}
 	if err := validateID(opt.ID); err != nil {
+		return model.Instance{}, err
+	}
+	if opt.Project != "" {
+		if err := ValidateProjectID(opt.Project, opt.ID); err != nil {
+			return model.Instance{}, err
+		}
+	}
+	if err := ValidateIdleAfter(opt.IdleAfter); err != nil {
 		return model.Instance{}, err
 	}
 	if opt.Restart == "" {
@@ -520,8 +544,10 @@ func (m *Manager) Create(ctx context.Context, opt CreateOptions) (model.Instance
 		ID: opt.ID, Engine: eng.Name, Version: version, Image: image,
 		Port: port, DataDir: dataDir, Env: eng.FirstRunEnv(password),
 		CreatedAt: m.clock().UTC(), Status: model.StatusCreating,
-		Scope:   m.cfg.Scope,
-		Restart: opt.Restart,
+		Scope:     m.cfg.Scope,
+		Restart:   opt.Restart,
+		Project:   opt.Project,
+		IdleAfter: opt.IdleAfter,
 		// The user asked for this instance; unless they said --no-start, they
 		// want it running, and that intent must outlive a reboot.
 		Desired: desiredFor(opt.Start),
@@ -619,22 +645,27 @@ func (m *Manager) rollback(id string) {
 
 // Start starts an existing instance.
 func (m *Manager) Start(ctx context.Context, id string) error {
-	return m.transition(ctx, id, func(inst *model.Instance) error {
-		if err := m.rt.Start(ctx, inst.ContainerName()); err != nil {
-			if errors.Is(err, runtime.ErrNotFound) {
-				inst.Status = model.StatusMissing
-				return fmt.Errorf("%w: %s (run `dbctl rm %s` then recreate)", ErrContainerMissing, id, id)
-			}
-			return err
+	return m.transition(ctx, id, func(inst *model.Instance) error { return m.start(ctx, inst) })
+}
+
+func (m *Manager) start(ctx context.Context, inst *model.Instance) error {
+	id := inst.ID
+	if err := m.rt.Start(ctx, inst.ContainerName()); err != nil {
+		if errors.Is(err, runtime.ErrNotFound) {
+			inst.Status = model.StatusMissing
+			return fmt.Errorf("%w: %s (run `dbctl rm %s` then recreate)", ErrContainerMissing, id, id)
 		}
-		inst.Status = model.StatusRunning
-		inst.Desired = model.DesiredRunning
-		inst.LastExitCode = 0
-		// Running again, however it got here: the shutdown that stopped it has
-		// been undone and must not be undone twice.
-		inst.Suspended = false
-		return nil
-	})
+		return err
+	}
+	inst.Status = model.StatusRunning
+	inst.Desired = model.DesiredRunning
+	inst.LastExitCode = 0
+	// Running again, however it got here: the shutdown that stopped it has
+	// been undone and must not be undone twice.
+	inst.Suspended = false
+	inst.IdleSleeping = false
+	m.resetIdle(id)
+	return nil
 }
 
 // RestartInstance stops and starts an instance. Restarting is the most common
@@ -642,39 +673,28 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 // it as one call keeps desired state consistent throughout -- a stop followed
 // by a start would briefly record the instance as deliberately stopped.
 func (m *Manager) RestartInstance(ctx context.Context, id string, timeoutSecs uint) error {
-	lock := m.lockFor(id)
-	lock.Lock()
-	defer lock.Unlock()
-
-	m.mu.Lock()
-	inst, ok := m.instances[id]
-	m.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
-	}
-
-	defer m.mutating()()
-
-	name := inst.ContainerName()
-	if err := m.rt.Stop(ctx, name, m.stopTimeoutFor(*inst, timeoutSecs)); err != nil {
-		if errors.Is(err, runtime.ErrNotFound) {
-			inst.Status = model.StatusMissing
-			_ = m.save(false)
-			return fmt.Errorf("%w: %s", ErrContainerMissing, id)
+	return m.transition(ctx, id, func(inst *model.Instance) error {
+		name := inst.ContainerName()
+		if err := m.rt.Stop(ctx, name, m.stopTimeoutFor(*inst, timeoutSecs)); err != nil {
+			if errors.Is(err, runtime.ErrNotFound) {
+				inst.Status = model.StatusMissing
+				return fmt.Errorf("%w: %s", ErrContainerMissing, id)
+			}
+			return err
 		}
-		return err
-	}
-	if err := m.rt.Start(ctx, name); err != nil {
-		inst.Status = model.StatusStopped
-		_ = m.save(false)
-		return fmt.Errorf("restarting %s: %w", id, err)
-	}
+		if err := m.rt.Start(ctx, name); err != nil {
+			inst.Status = model.StatusStopped
+			return fmt.Errorf("restarting %s: %w", id, err)
+		}
 
-	inst.Status = model.StatusRunning
-	inst.Desired = model.DesiredRunning
-	inst.LastExitCode = 0
-	inst.Suspended = false
-	return m.save(false)
+		inst.Status = model.StatusRunning
+		inst.Desired = model.DesiredRunning
+		inst.LastExitCode = 0
+		inst.Suspended = false
+		inst.IdleSleeping = false
+		m.resetIdle(id)
+		return nil
+	})
 }
 
 // stopTimeoutFor returns the engine's shutdown budget, falling back to a safe
@@ -695,41 +715,46 @@ func (m *Manager) stopTimeoutFor(inst model.Instance, requested uint) uint {
 // always what the caller wants: too short a timeout means SIGKILL mid-write
 // and crash recovery on the next start.
 func (m *Manager) Stop(ctx context.Context, id string, timeoutSecs uint) error {
-	return m.transition(ctx, id, func(inst *model.Instance) error {
-		if err := m.rt.Stop(ctx, inst.ContainerName(), m.stopTimeoutFor(*inst, timeoutSecs)); err != nil {
-			if errors.Is(err, runtime.ErrNotFound) {
-				inst.Status = model.StatusMissing
-				return fmt.Errorf("%w: %s", ErrContainerMissing, id)
-			}
-			return err
+	return m.transition(ctx, id, func(inst *model.Instance) error { return m.stop(ctx, inst, timeoutSecs) })
+}
+
+func (m *Manager) stop(ctx context.Context, inst *model.Instance, timeoutSecs uint) error {
+	id := inst.ID
+	if err := m.rt.Stop(ctx, inst.ContainerName(), m.stopTimeoutFor(*inst, timeoutSecs)); err != nil {
+		if errors.Is(err, runtime.ErrNotFound) {
+			inst.Status = model.StatusMissing
+			return fmt.Errorf("%w: %s", ErrContainerMissing, id)
 		}
-		inst.Status = model.StatusStopped
-		// An explicit stop is a durable decision: it must survive a reboot,
-		// so nothing auto-starts this instance again until the user says so.
-		inst.Desired = model.DesiredStopped
-		// This stop is the user's, which supersedes any earlier shutdown of
-		// ours -- otherwise quitting and relaunching would start a database
-		// they had just stopped by hand.
-		inst.Suspended = false
-		return nil
-	})
+		return err
+	}
+	inst.Status = model.StatusStopped
+	// An explicit stop is a durable decision: it must survive a reboot,
+	// so nothing auto-starts this instance again until the user says so.
+	inst.Desired = model.DesiredStopped
+	// This stop is the user's, which supersedes any earlier shutdown of
+	// ours -- otherwise quitting and relaunching would start a database
+	// they had just stopped by hand.
+	inst.Suspended = false
+	inst.IdleSleeping = false
+	m.resetIdle(id)
+	return nil
 }
 
 func (m *Manager) transition(ctx context.Context, id string, fn func(*model.Instance) error) error {
 	lock := m.lockFor(id)
 	lock.Lock()
 	defer lock.Unlock()
-
-	m.mu.Lock()
-	inst, ok := m.instances[id]
-	m.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
-	}
-
 	defer m.mutating()()
 
-	err := fn(inst)
+	inst, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+
+	err = fn(&inst)
+	m.mu.Lock()
+	m.instances[id] = &inst
+	m.mu.Unlock()
 	if saveErr := m.save(false); saveErr != nil && err == nil {
 		err = saveErr
 	}
@@ -905,13 +930,26 @@ func (m *Manager) Restore(ctx context.Context) (RestoreReport, error) {
 				"hint", "the engine may run crash recovery; see `dbctl logs "+inst.ID+"`")
 		}
 
-		if err := m.Start(ctx, inst.ID); err != nil {
+		var started bool
+		err := m.transition(ctx, inst.ID, func(current *model.Instance) error {
+			if current.Status == model.StatusRunning || current.Status == model.StatusMissing || !current.ShouldAutoStart() {
+				return nil
+			}
+			if err := m.start(ctx, current); err != nil {
+				return err
+			}
+			started = true
+			return nil
+		})
+		if err != nil {
 			rep.Failed[inst.ID] = err.Error()
 			m.log.Error("failed to restore instance", "id", inst.ID, "error", err)
 			continue
 		}
-		rep.Started = append(rep.Started, inst.ID)
-		m.log.Info("restored instance", "id", inst.ID, "restart", inst.Restart)
+		if started {
+			rep.Started = append(rep.Started, inst.ID)
+			m.log.Info("restored instance", "id", inst.ID, "restart", inst.Restart)
+		}
 	}
 	sort.Strings(rep.Started)
 	return rep, nil
@@ -937,6 +975,9 @@ func (m *Manager) Supervise(ctx context.Context, interval time.Duration) {
 		case <-t.C:
 			if _, err := m.Reconcile(ctx); err != nil {
 				m.log.Warn("supervision reconcile failed", "error", err)
+				m.mu.Lock()
+				clear(m.idle)
+				m.mu.Unlock()
 				continue
 			}
 			rep, err := m.Restore(ctx)
@@ -947,6 +988,7 @@ func (m *Manager) Supervise(ctx context.Context, interval time.Duration) {
 			if len(rep.Started) > 0 {
 				m.log.Info("supervision restarted instances", "started", rep.Started)
 			}
+			m.sleepIdle(ctx)
 		}
 	}
 }
@@ -1030,7 +1072,12 @@ func (m *Manager) Suspend(ctx context.Context) (SuspendReport, error) {
 	for _, inst := range running {
 		lock := m.lockFor(inst.ID)
 		lock.Lock()
-		err := m.rt.Stop(ctx, inst.ContainerName(), m.stopTimeoutFor(inst, 0))
+		current, err := m.Get(inst.ID)
+		if err != nil || current.Status != model.StatusRunning {
+			lock.Unlock()
+			continue
+		}
+		err = m.rt.Stop(ctx, current.ContainerName(), m.stopTimeoutFor(current, 0))
 		m.mu.Lock()
 		if cur, ok := m.instances[inst.ID]; ok {
 			switch {

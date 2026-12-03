@@ -1,9 +1,13 @@
 # DBForge
-<img width="384" height="471" alt="screenshot-2026-10-05_21-46-39" src="https://github.com/user-attachments/assets/db68a069-139a-4f1c-a42b-40bbbebd4f55" />
+![DBForge bar panel showing local database instances and their start and stop switches](preview.png)
 
-Local database instances on Omarchy — any engine, any version, side by side —
-and a bar widget to drive them. See what is running, start and stop it,
-create a new instance, and copy a connection string, without leaving the bar.
+Run multiple versions of your local databases side by side and manage them
+from the Omarchy bar. Start or stop an instance, create a new one, and copy
+its connection string without leaving the panel.
+
+**New in 0.11:** Start or stop a project's databases together from **Projects**,
+and use the clock beside an instance to let it sleep automatically when
+it has no open TCP connections or recent TCP traffic. See [Usage](#usage).
 
 The widget is a front end. The thing it drives is **DBForge**, a daemon that
 runs local Postgres, MySQL and Redis instances as rootless Podman containers,
@@ -49,6 +53,8 @@ and writes nothing outside the commands below.
 | `dbctl start` / `stop <id>` | the row switch | Starts or stops an instance |
 | `dbctl engines` | on load | Lists the engines and versions the create form offers |
 | `dbctl create <engine:version> [--name ID]` | the create form | Creates and starts a new instance; destroying stays in the TUI |
+| `dbctl up`, `down`, or `project-status` with `--file PATH` | the Projects panel | Starts, stops, or checks the databases declared in a preset |
+| `dbctl idle-sleep <id> <duration\|off>` | the instance's clock button | Sets how long the database can stay idle before the daemon stops it |
 | `dbctl conn <id>` | copy action | Produces the connection string |
 | `wl-copy` | copy action | Puts it on the clipboard |
 | `systemctl --user start dbforged` | the offline row | Starts the daemon, when you ask it to |
@@ -179,11 +185,42 @@ stop it. Clicking a row copies its connection string.
 | `c` | Copy the selected instance's connection string |
 | `t` | Open the DBForge TUI |
 | `r` | Refresh now |
-| `esc` | Close |
+| `p` | Open Projects |
+| `i` | Configure idle sleep for the selected instance |
+| `esc` | Close the form or panel |
 
-Creating and destroying instances is deliberately not here. Those are
-destructive enough to deserve a confirmation step, which is what the TUI is
-for; `t` gets you there.
+### Project presets
+
+Save a `dbforge.toml` in your project:
+
+```toml
+project = "myapp"
+
+[databases.db]
+engine = "postgres:16"
+
+[databases.cache]
+engine = "redis:7"
+```
+
+Open **Projects**, enter the file's absolute path, and choose **Start**,
+**Stop**, or **Status**. Save the path under **Default project preset** in the
+widget settings to fill it in next time. Starting a project reuses its
+existing instances and data. The same actions are available through
+`dbctl up`, `dbctl down`, and `dbctl project-status`. See
+[Project presets](dbforge/README.md#project-presets) for details.
+
+### Idle sleep
+
+Use the clock beside an instance to choose **Off**, **15m**, **30m**, or **1h**.
+Idle sleep is off by default. The daemon stops an opted-in instance after
+the quiet period. Open TCP connections, including connection pools, keep it
+awake. The row shows **sleeping**, and its usual switch wakes it with the same
+data and port. See [Idle sleep](dbforge/README.md#idle-sleep) for how activity
+is measured.
+
+Use the **+** button to create an instance. To destroy one, open the TUI
+with `t`.
 
 When the daemon is not running the panel says so and offers to start it, which
 is a different situation from having no instances — the panel distinguishes
@@ -198,6 +235,7 @@ Configurable per widget from Omarchy's bar settings:
 | Refresh interval | 10s | How often to poll `dbforged`. The panel also refreshes when opened and after every action, so a long interval costs little. |
 | `dbctl` binary | auto | Leave empty to search `$DBFORGE_DBCTL`, `~/.local/bin`, `/usr/local/bin`, `/usr/bin`, then `PATH`. |
 | `dbforge-tui` binary | auto | Same search, for the terminal action. |
+| Default project preset | empty | Absolute path to a `dbforge.toml` file to fill in when opening Projects. |
 
 The search exists because the shell is started by the systemd user manager,
 whose environment has no `~/.local/bin` on `PATH`. A bare `dbctl` would resolve

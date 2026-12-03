@@ -19,6 +19,7 @@ Item {
   property bool refreshing: false
   property string lastError: ""
   property string actionStatus: ""
+  property string projectResult: ""
   // A failed start/stop/create, kept apart from lastError because every
   // successful refresh clears that one -- and the settle poll refreshes
   // within a second of the failure, which would wipe the reason off screen.
@@ -140,10 +141,25 @@ Item {
     settleTimer.restart()
   }
 
-  function runAction(command, message) {
+  function runProject(verb, path) {
+    if (busy || creating || offline || !path.startsWith("/")) return
+    var message = { up: "Starting project…", down: "Stopping project…", "project-status": "Checking project…" }
+    if (!Object.prototype.hasOwnProperty.call(message, verb)) return
+    projectResult = ""
+    runAction([_dbctl, verb, "--file", path], message[verb],
+      verb === "project-status" ? "project-status" : "")
+  }
+
+  function setIdleSleep(id, value) {
+    if (busy || creating || offline) return
+    runAction([_dbctl, "idle-sleep", id, value], "Saving idle sleep…")
+  }
+
+  function runAction(command, message, resultKind) {
     if (!ready || actionProcess.running) return
     actionStatus = message
     actionError = ""
+    actionProcess.resultKind = resultKind || ""
     actionProcess.command = command
     actionProcess.running = true
   }
@@ -244,7 +260,7 @@ Item {
       if (ticks >= 6) {
         ticks = 0
         running = false
-        if (!createProcess.running) root.actionStatus = ""
+        if (!createProcess.running && !actionProcess.running) root.actionStatus = ""
       }
     }
   }
@@ -298,6 +314,7 @@ Item {
 
   Process {
     id: actionProcess
+    property string resultKind: ""
     running: false
     command: []
     stdout: StdioCollector { id: actionOut; waitForEnd: true }
@@ -307,9 +324,14 @@ Item {
         root.actionError = Model.elide(String(actionErr.text || actionOut.text || "") || "Command failed")
         root.actionStatus = ""
       }
-      settleTimer.ticks = 0
-      settleTimer.restart()
-      root.refresh()
+      if (resultKind === "project-status") {
+        root.actionStatus = ""
+        if (exitCode === 0) root.projectResult = Model.projectStatusText(actionOut.text)
+      } else {
+        settleTimer.ticks = 0
+        settleTimer.restart()
+        root.refresh()
+      }
     }
   }
 

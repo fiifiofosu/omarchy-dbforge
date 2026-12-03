@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.fiifiofosu.dbforge",
   "name": "DBForge",
-  "version": "0.10.4",
+  "version": "0.11.0",
   "author": "Ebenezer Nana Ofosu",
   "license": "MIT",
-  "description": "Local database instances in the Omarchy bar: status at a glance, start/stop, and copy a connection string.",
+  "description": "Manage local databases from the Omarchy bar with project presets, idle sleep, and connection shortcuts.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,14 +14,15 @@
   },
   "barWidget": {
     "displayName": "DBForge",
-    "description": "Start and stop local Postgres/MySQL/Redis instances and copy their connection strings.",
+    "description": "Manage local database instances and project presets, and let idle databases sleep.",
     "category": "Development",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
       "refreshIntervalSec": 10,
       "dbctlPath": "",
-      "tuiPath": ""
+      "tuiPath": "",
+      "projectPresetPath": ""
     },
     "schema": [
       {
@@ -47,6 +48,13 @@
         "label": "dbforge-tui binary",
         "defaultValue": "",
         "description": "Leave empty to search alongside dbctl. Opened by the panel's terminal action."
+      },
+      {
+        "key": "projectPresetPath",
+        "type": "path",
+        "label": "Default project preset",
+        "defaultValue": "",
+        "description": "Absolute path to a dbforge.toml file. You can select a different preset from the DBForge panel."
       }
     ]
   }
